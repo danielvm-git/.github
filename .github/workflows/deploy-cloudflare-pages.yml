@@ -38,6 +38,14 @@ on:
         required: false
         type: string
         default: site
+      access:
+        description: >-
+          The site sits behind Cloudflare Access (an Access app already covers the
+          domain and <project>.pages.dev). The smoke test then expects a redirect
+          to the Access login on both hosts and fails on a 200.
+        required: false
+        type: boolean
+        default: false
     secrets:
       # Optional here because it usually lives in the caller's "production"
       # environment, which this job reads directly (environment secrets are
@@ -65,6 +73,7 @@ jobs:
       PROJECT: ${{ inputs.project }}
       DOMAIN: ${{ inputs.domain }}
       ZONE: ${{ inputs.zone }}
+      ACCESS: ${{ inputs.access }}
     steps:
       - name: Download site
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
@@ -110,6 +119,7 @@ jobs:
           # name when that one is taken, so read it instead of guessing.
           TARGET=$(api GET "$ACC/$PROJECT" | jq -r .result.subdomain)
           [ -n "$TARGET" ] && [ "$TARGET" != null ] || { echo "::error::no pages.dev subdomain for $PROJECT"; exit 1; }
+          echo "PAGES_HOST=$TARGET" >> "$GITHUB_ENV"
           REC=$(api GET "/zones/$ZONE_ID/dns_records?name=$DOMAIN" | jq -c '.result[0] // empty')
           if [ -z "$REC" ]; then
             echo "creating CNAME $DOMAIN -> $TARGET"
@@ -124,6 +134,7 @@ jobs:
         run: npx --yes wrangler@4.93.0 pages deploy site --project-name="$PROJECT" --branch=main --commit-hash="$GITHUB_SHA"
 
       - name: Smoke test
+        if: ${{ !inputs.access }}
         run: |
           # A new custom domain needs a few minutes for its certificate.
           for i in $(seq 1 30); do
@@ -132,3 +143,22 @@ jobs:
             echo "attempt $i: HTTP $code"; sleep 20
           done
           echo "::error::https://$DOMAIN/ did not return 200"; exit 1
+
+      # Behind Access, nothing may answer 200 without a login: not the custom
+      # domain, and not the pages.dev name, which would otherwise bypass Access.
+      - name: Check Cloudflare Access is enforced
+        if: ${{ inputs.access }}
+        run: |
+          check() {
+            local host=$1 code loc
+            for i in $(seq 1 30); do
+              # Newline in -w: without it `read` hits EOF and returns 1.
+              read -r code loc < <(curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' "https://$host/" || echo 000)
+              if [ "$code" = 302 ] && [[ "$loc" == https://*.cloudflareaccess.com/* ]]; then echo "https://$host/ -> Access"; return 0; fi
+              [ "$code" = 200 ] && { echo "::error::https://$host/ answered 200 without login: Access is not protecting it"; return 1; }
+              echo "attempt $i: $host HTTP $code"; sleep 20
+            done
+            echo "::error::https://$host/ returned $code $loc"; return 1
+          }
+          check "$DOMAIN"
+          check "$PAGES_HOST"
